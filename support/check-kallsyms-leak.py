@@ -13,6 +13,7 @@ Exit 0 when clean, 1 when a candidate leak is printed.
 import sys
 
 # Keep in sync with kernel/kallsyms.c s_show() (support/susfs-bakasu-r9.patch)
+# plus the LTO / __func__ rules below, which mirror the same s_show() block.
 PREFIX = [
     "ksu_", "__ksu_", "susfs_", "ksud", "is_ksu_", "is_manager_",
     "escape_to_", "setup_selinux", "track_throne", "on_post_fs_data",
@@ -34,6 +35,11 @@ ALLOW = {
 # __qdf_nbuf_get_tx_cksum). Stripped before the substring test.
 KSTRIP = ("__kstrtab_", "__ksymtab_", "__param_str_", "__param_")
 
+# Mirrors the s_show() rule for clang-generated string symbols:
+#   __func__.<fn>.llvm.<hash>
+# where <fn> is a KSU/SUSFS helper. Only these prefixes are filtered at
+# runtime, so only these count as hidden here.
+FUNC_PREFIX = ("ksu_", "__ksu_", "susfs_", "ksud", "kernelsu")
 
 def main() -> int:
     if len(sys.argv) != 2:
@@ -59,6 +65,17 @@ def main() -> int:
             if any(name.startswith(p) for p in PREFIX):
                 hidden.append(name)
                 continue
+            # Mirror the LTO initcall rule: module_init(kernelsu_init)
+            # becomes __initcall_<counter>_<line>_kernelsu_init6.
+            if name.startswith("__initcall_") and "kernelsu" in name:
+                hidden.append(name)
+                continue
+            # Mirror the __func__ rule in s_show().
+            if name.startswith("__func__."):
+                rest = name[len("__func__."):]
+                if any(rest.startswith(p) for p in FUNC_PREFIX):
+                    hidden.append(name)
+                    continue
             if name in ALLOW:
                 continue
             core = name

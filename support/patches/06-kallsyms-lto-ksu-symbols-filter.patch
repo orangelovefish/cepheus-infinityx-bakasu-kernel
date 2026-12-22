@@ -1,0 +1,33 @@
+--- a/kernel/kallsyms.c
++++ b/kernel/kallsyms.c
+@@ -23,6 +23,7 @@
+ #include <linux/slab.h>
+ #include <linux/filter.h>
+ #include <linux/compiler.h>
++#include <linux/string.h>
+ 
+ /*
+  * These will be re-linked against their real values
+@@ -646,7 +647,21 @@
+ 			susfs_starts_with(iter->name, "is_ksud_") ||
+ 			susfs_starts_with(iter->name, "is_task_ksu_") ||
+ 			susfs_starts_with(iter->name, "setup_ksu_") ||
+-			susfs_starts_with(iter->name, "__initcall_kernelsu"))
++			susfs_starts_with(iter->name, "__initcall_kernelsu") ||
++			/*
++			 * LTO names initcalls __initcall_<counter>_<line>_<fn><id>,
++			 * so kernelsu_init() would expose itself; clang also emits
++			 * __func__.<fn>.llvm.<hash> string symbols for KSU functions
++			 * that use __func__. Hide both from /proc/kallsyms.
++			 */
++			(susfs_starts_with(iter->name, "__initcall_") &&
++			 strstr(iter->name, "kernelsu")) ||
++			(susfs_starts_with(iter->name, "__func__.") &&
++			 (susfs_starts_with(iter->name + 9, "ksu_") ||
++			  susfs_starts_with(iter->name + 9, "__ksu_") ||
++			  susfs_starts_with(iter->name + 9, "susfs_") ||
++			  susfs_starts_with(iter->name + 9, "ksud") ||
++			  susfs_starts_with(iter->name + 9, "kernelsu"))))
+ 		{
+ 
+ 			return 0;

@@ -34,7 +34,8 @@ P_AVC="$HERE/patches/02-susfs-avc-stubs.patch"
 P_UIDF="$HERE/patches/03-susfs-sus-path-uidfilter-stubs.patch"
 P_WLAN="$HERE/patches/04-wlan-debugfs-nonfatal.patch"
 P_THRONE="$HERE/patches/05-bakasu-throne-tracker-susfs-include.patch"
-for p in "$P_MAIN" "$P_AVC" "$P_UIDF" "$P_WLAN" "$P_THRONE"; do
+P_LEAKF="$HERE/patches/06-kallsyms-lto-ksu-symbols-filter.patch"
+for p in "$P_MAIN" "$P_AVC" "$P_UIDF" "$P_WLAN" "$P_THRONE" "$P_LEAKF"; do
     [ -f "$p" ] || fail "patch file missing: $p"
 done
 
@@ -118,6 +119,21 @@ fi
 grep -q 'defined(CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER) || defined(CONFIG_KSU_SUSFS_SUS_PATH)' \
     "$KSU_DIR/manager/throne_tracker.c" \
     || fail "throne_tracker.c SUSFS include guard not fixed"
+
+# 6) The tree is built with CONFIG_LTO_CLANG=y: module_init(kernelsu_init)
+#    becomes __initcall_<counter>_<line>_kernelsu_init6 and clang emits
+#    __func__.<fn>.llvm.<hash> string symbols for KSU functions that use
+#    __func__ (pr_err paths). Those names bypassed the s_show() prefix
+#    filter and leaked through /proc/kallsyms. Extend the runtime filter
+#    and mirror the rules in support/check-kallsyms-leak.py.
+if grep -q 'strstr(iter->name, "kernelsu")' kernel/kallsyms.c; then
+    note "kallsyms LTO/__func__ filter already applied, skipping"
+else
+    note "applying $P_LEAKF"
+    git apply --verbose "$P_LEAKF" || fail "git apply failed: $P_LEAKF"
+fi
+grep -q 'strstr(iter->name, "kernelsu")' kernel/kallsyms.c \
+    || fail "kallsyms LTO/__func__ filter not applied"
 
 # ------------------------------------------------------------------
 # Semantic assertions: function-scope, not bare grep -F
@@ -354,6 +370,16 @@ for pfx in ("anon_ksu_", "do_ksu_", "is_ksud_", "is_task_ksu_",
             "setup_ksu_", "__initcall_kernelsu"):
     if 'susfs_starts_with(iter->name, "%s")' % pfx not in kk:
         errs.append("kernel/kallsyms.c: filter missing prefix %s" % pfx)
+for need in ("strstr(iter->name, \"kernelsu\")",
+             'susfs_starts_with(iter->name, "__func__.")',
+             'susfs_starts_with(iter->name + 9, "ksu_")',
+             'susfs_starts_with(iter->name + 9, "__ksu_")',
+             'susfs_starts_with(iter->name + 9, "susfs_")',
+             'susfs_starts_with(iter->name + 9, "ksud")',
+             'susfs_starts_with(iter->name + 9, "kernelsu")',
+             "#include <linux/string.h>"):
+    if need not in kk:
+        errs.append("kernel/kallsyms.c: LTO/__func__ leak filter missing %s" % need)
 
 if errs:
     for e in errs:

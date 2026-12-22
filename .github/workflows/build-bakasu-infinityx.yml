@@ -561,7 +561,9 @@ jobs:
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE/artifacts"
-          sha256sum *.zip Image.gz > SHA256SUMS.txt
+          sha256sum *.zip Image.gz kernel.config System.map \
+            ikconfig.extracted version.txt repack_with_magiskboot.sh \
+            > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: '17. Upload artifacts'
