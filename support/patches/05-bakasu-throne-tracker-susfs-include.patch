@@ -1,0 +1,19 @@
+--- a/manager/throne_tracker.c
++++ b/manager/throne_tracker.c
+@@ -11,7 +11,15 @@
+ #include <linux/stat.h>
+ #include <linux/namei.h>
+ #include <linux/kernel.h> // for container_of in UL
+-#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
++/*
++ * BakaSU v1.0.0 only includes <linux/susfs.h> for the priority UID
++ * filter, but do_track_throne() calls susfs_parse_sus_path_app_strings()
++ * whenever CONFIG_KSU_SUSFS_SUS_PATH is enabled. This SUSFS v2.3.0 tree
++ * has no priority filter, so include the SUSFS API header for SUS_PATH
++ * too, otherwise the call has no prototype (-Werror=implicit-function-
++ * declaration).
++ */
++#if defined(CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER) || defined(CONFIG_KSU_SUSFS_SUS_PATH)
+ #include <linux/susfs.h>
+ #endif
+ 

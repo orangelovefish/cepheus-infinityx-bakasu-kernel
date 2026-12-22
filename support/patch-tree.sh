@@ -33,7 +33,8 @@ P_MAIN="$HERE/patches/01-susfs-bakasu-v1.0.0-hooks.patch"
 P_AVC="$HERE/patches/02-susfs-avc-stubs.patch"
 P_UIDF="$HERE/patches/03-susfs-sus-path-uidfilter-stubs.patch"
 P_WLAN="$HERE/patches/04-wlan-debugfs-nonfatal.patch"
-for p in "$P_MAIN" "$P_AVC" "$P_UIDF" "$P_WLAN"; do
+P_THRONE="$HERE/patches/05-bakasu-throne-tracker-susfs-include.patch"
+for p in "$P_MAIN" "$P_AVC" "$P_UIDF" "$P_WLAN" "$P_THRONE"; do
     [ -f "$p" ] || fail "patch file missing: $p"
 done
 
@@ -87,6 +88,36 @@ else
     note "applying $P_WLAN"
     git apply --verbose "$P_WLAN" || fail "git apply failed: $P_WLAN"
 fi
+
+# 5) BakaSU v1.0.0 upstream regression: manager/throne_tracker.c includes
+#    <linux/susfs.h> only when CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER is set,
+#    yet calls susfs_parse_sus_path_app_strings() whenever SUS_PATH is on.
+#    This SUSFS v2.3.0 has no priority filter (so PRIORITY_UID_FILTER=n),
+#    which left the call without a prototype (-Wimplicit-function-declaration).
+#    drivers/kernelsu is a symlink to the BakaSU checkout and git apply
+#    refuses paths beyond a symlink, so patch the resolved directory.
+#    (Tested against BakaSU v1.0.0; the already-patched guard makes this
+#    idempotent and keeps newer BakaSU revisions working if they fix it.)
+KSU_DIR="$(readlink -f drivers/kernelsu)"
+KSU_ROOT="$(dirname "$KSU_DIR")"
+if grep -q 'defined(CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER) || defined(CONFIG_KSU_SUSFS_SUS_PATH)' \
+        "$KSU_DIR/manager/throne_tracker.c"; then
+    note "BakaSU throne_tracker SUSFS include fix already applied, skipping"
+else
+    note "applying $P_THRONE"
+    if command -v patch >/dev/null 2>&1; then
+        patch --batch --forward --no-backup-if-mismatch -p1 -d "$KSU_DIR" < "$P_THRONE" \
+            || fail "patch failed: $P_THRONE"
+    elif git -C "$KSU_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        git -C "$KSU_ROOT" apply --verbose --directory="$(basename "$KSU_DIR")" "$P_THRONE" \
+            || fail "git apply failed: $P_THRONE"
+    else
+        fail "neither patch(1) nor a BakaSU git checkout is available for $P_THRONE"
+    fi
+fi
+grep -q 'defined(CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER) || defined(CONFIG_KSU_SUSFS_SUS_PATH)' \
+    "$KSU_DIR/manager/throne_tracker.c" \
+    || fail "throne_tracker.c SUSFS include guard not fixed"
 
 # ------------------------------------------------------------------
 # Semantic assertions: function-scope, not bare grep -F
@@ -237,6 +268,21 @@ for need in (
         "int susfs_add_sus_avd_allowed_by_type(u32 s_type, u32 t_type, u32 c_type,"):
     if need not in sh:
         errs.append("include/linux/susfs.h: missing %s" % need)
+
+# ---- BakaSU v1.0.0 throne_tracker include regression ----------------
+# do_track_throne() calls susfs_parse_sus_path_app_strings() under
+# CONFIG_KSU_SUSFS_SUS_PATH, but stock BakaSU v1.0.0 gates
+# <linux/susfs.h> on PRIORITY_UID_FILTER only. Require SUS_PATH in the
+# guard that precedes the include (or an unconditional include).
+tt = read("drivers/kernelsu/manager/throne_tracker.c")
+if "susfs_parse_sus_path_app_strings" not in tt:
+    errs.append("drivers/kernelsu/manager/throne_tracker.c: SUS_PATH refresh call missing")
+else:
+    inc = re.search(r"(#if[^\n]*\n)?#include <linux/susfs\.h>", tt)
+    if not inc:
+        errs.append("drivers/kernelsu/manager/throne_tracker.c: <linux/susfs.h> not included")
+    elif inc.group(1) and "CONFIG_KSU_SUSFS_SUS_PATH" not in inc.group(1):
+        errs.append("drivers/kernelsu/manager/throne_tracker.c: <linux/susfs.h> guarded without CONFIG_KSU_SUSFS_SUS_PATH")
 
 # ---- security/inode.c ------------------------------------------------
 ino = read("security/inode.c")
