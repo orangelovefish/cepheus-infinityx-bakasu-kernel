@@ -1,0 +1,634 @@
+# =============================================================
+# Xiaomi 9 (cepheus / SM8150) - Project Infinity-X 4.3 (Android 17)
+# Linux 4.14.357-openela (non-GKI) + BakaSU v1.0.0 + SUSFS v2.3.0
+#
+#   kernel base : JoK3rLeE/android_kernel_xiaomi_sm8150 @ 17.0-stable
+#   root        : Baka-SU/BakaSU @ v1.0.0 (UAPI 7, driver 35341)
+#   hook mode   : CONFIG_KSU_SUSFS (inline), manual hook off
+#   SUSFS       : v2.3.0 already in-tree; BakaSU v1.0.0 glue applied by
+#                 support/patch-tree.sh
+#
+# Output: AnyKernel3 flashable zip + Image.gz + kernel.config +
+#         System.map + ikconfig.extracted + repack_with_magiskboot.sh +
+#         SHA256SUMS.txt -> artifact, and a prerelease GitHub Release.
+# =============================================================
+name: build-bakasu-infinityx
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_ref:
+        description: 'Kernel ref (branch/tag/SHA of JoK3rLeE/android_kernel_xiaomi_sm8150)'
+        required: false
+        default: '17.0-stable'
+      bakasu_ref:
+        description: 'BakaSU ref (tag/branch/SHA; must match the manager APK UAPI)'
+        required: false
+        default: 'v1.0.0'
+      extra_kcflags:
+        description: 'Extra KCFLAGS (leave empty if unsure)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+env:
+  KERNEL_REPO: 'https://github.com/JoK3rLeE/android_kernel_xiaomi_sm8150.git'
+  KERNEL_REF: ${{ github.event.inputs.kernel_ref || '17.0-stable' }}
+  BAKASU_REPO: 'https://github.com/Baka-SU/BakaSU.git'
+  BAKASU_REF: ${{ github.event.inputs.bakasu_ref || 'v1.0.0' }}
+  AK3_REPO: 'https://github.com/osm0sis/AnyKernel3.git'
+  AOSP_CLANG_URL: 'https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r530567.tar.gz'
+  DEVICE_CODENAME: 'cepheus'
+  ANDROID_TARGET: 'Project Infinity-X 4.3 (Android 17)'
+  # clean build fingerprint: keeps /proc/version free of runner-* hints
+  KBUILD_BUILD_USER: 'android-build'
+  KBUILD_BUILD_HOST: 'localhost'
+
+jobs:
+  build:
+    name: cepheus-infinityx43-bakasu-v1.0.0-susfs
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+
+    steps:
+      - name: '0. Checkout build support files'
+        uses: actions/checkout@v4
+
+      - name: '1. Runner info and target'
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -a
+          echo "cores=$(nproc)"
+          free -h
+          df -h /
+          echo "TARGET : $ANDROID_TARGET"
+          echo "DEVICE : $DEVICE_CODENAME (SM8150, non-GKI 4.14)"
+          echo "KERNEL : $KERNEL_REPO @ $KERNEL_REF"
+          echo "BAKASU : $BAKASU_REPO @ $BAKASU_REF"
+          ls -l support/patch-tree.sh support/override.config \
+                support/anykernel.sh support/assert-config.py \
+                support/check-ikconfig.py support/check-symbols.py \
+                support/check-kallsyms-leak.py support/quiet-bakasu-dmesg.py \
+                support/repack_with_magiskboot.sh support/release-notes.tmpl.md \
+                support/patches/
+
+      - name: '2. Free disk space'
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          sudo docker image prune -af || true
+          df -h /
+
+      - name: '3. Install build dependencies'
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            bc bison build-essential ccache cpio curl flex git libelf-dev \
+            libssl-dev lz4 lzop python3 rsync xz-utils zip unzip zstd \
+            device-tree-compiler
+
+      - name: '4. Restore toolchain cache'
+        id: tc-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/toolchains
+          key: cepheus-a17-clang-r530567-v2
+
+      - name: '5. Prepare clang-r530567 toolchain'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TC="$HOME/toolchains/aosp"
+          mkdir -p "$HOME/toolchains"
+
+          fetch_tc() {
+            local url="$1" out="$2" try
+            for try in 1 2 3 4 5; do
+              echo "--- attempt $try: $url"
+              rm -f "$out"
+              if curl -fL --retry 5 --retry-all-errors --retry-delay 5 \
+                   --connect-timeout 30 --max-time 900 --speed-time 60 --speed-limit 1024 \
+                   -o "$out" "$url"; then
+                if gzip -t "$out" 2>/dev/null; then
+                  echo "download verified: $(stat -c%s "$out") bytes"
+                  return 0
+                fi
+                echo "::warning::gzip integrity check failed (truncated download)"
+              else
+                echo "::warning::curl failed (exit $?)"
+              fi
+              sleep $((try * 5))
+            done
+            return 1
+          }
+
+          if [ ! -x "$TC/bin/clang" ]; then
+            if fetch_tc "$AOSP_CLANG_URL" "$RUNNER_TEMP/clang.tar.gz"; then
+              mkdir -p "$TC"
+              tar -xzf "$RUNNER_TEMP/clang.tar.gz" -C "$TC"
+            else
+              echo "::warning::AOSP clang r530567 unavailable, falling back to apt clang"
+              sudo apt-get install -y -qq --no-install-recommends clang lld llvm \
+                gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi || true
+              TC="/usr"
+            fi
+          fi
+
+          if [ -x "$TC/bin/clang" ]; then
+            echo "TC_DIR=$TC" >> "$GITHUB_ENV"
+            "$TC/bin/clang" --version | tee "$RUNNER_TEMP/clang-version.txt"
+            head -1 "$RUNNER_TEMP/clang-version.txt"
+          else
+            echo "::error::no usable clang toolchain"
+            exit 1
+          fi
+          rm -f "$RUNNER_TEMP/clang.tar.gz"
+
+      - name: '6. Shallow-clone kernel source'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p kernel
+          cd kernel
+          git init -q
+          git remote add origin "$KERNEL_REPO"
+          git fetch --depth=1 origin "$KERNEL_REF"
+          git checkout -q FETCH_HEAD
+          git config user.email "ci@cepheus.local"
+          git config user.name "cepheus-ci"
+          KC=$(git rev-parse HEAD)
+          echo "KERNEL_COMMIT=$KC" >> "$GITHUB_ENV"
+          echo "kernel commit: $KC"
+          head -6 Makefile
+          ls -l arch/arm64/configs/vendor/sm8150-perf_defconfig
+          ls -l arch/arm64/configs/vendor/xiaomi/cepheus.config
+          ls -l arch/arm64/configs/vendor/xiaomi/sm8150-common.config
+
+      - name: '7. Replace vendor KernelSU-Next with BakaSU (pinned)'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "--- dropping vendor drivers/kernelsu (KernelSU-Next) ---"
+          ls -ld kernel/drivers/kernelsu || true
+          rm -rf kernel/drivers/kernelsu
+
+          echo "--- clone BakaSU $BAKASU_REF ---"
+          # Full history, no blobs: `git rev-list --count HEAD` in Kbuild must
+          # see every commit (a shallow clone would report a wrong driver
+          # version), while blobs are fetched on demand at checkout.
+          rm -rf BakaSU
+          git clone --filter=blob:none --no-checkout "$BAKASU_REPO" BakaSU
+          git -C BakaSU checkout -q "$BAKASU_REF"
+
+          BC=$(git -C BakaSU rev-parse HEAD)
+          CNT=$(git -C BakaSU rev-list --count HEAD)
+          DRV=$((30000 + CNT + 700))
+          UAPI=$(grep -oP 'KERNEL_SU_UAPI_VERSION = \K[0-9]+' BakaSU/uapi/supercall.h | head -1)
+          echo "BAKASU_COMMIT=$BC" >> "$GITHUB_ENV"
+          echo "BAKASU_DRIVER=$DRV" >> "$GITHUB_ENV"
+          echo "BAKASU_UAPI=$UAPI" >> "$GITHUB_ENV"
+          echo "bakasu commit: $BC"
+          echo "bakasu commit count: $CNT -> driver version: $DRV"
+          echo "bakasu kernel UAPI: $UAPI"
+          [ "$DRV" -ge 35341 ] || { echo "::error::unexpected BakaSU driver version $DRV (expected >= 35341 for v1.0.0)"; exit 1; }
+
+          echo "--- link kernel/drivers/kernelsu -> BakaSU/kernel ---"
+          ln -sfn "$GITHUB_WORKSPACE/BakaSU/kernel" kernel/drivers/kernelsu
+          ls -l kernel/drivers/kernelsu
+          test -f kernel/drivers/kernelsu/Kbuild
+          test -f kernel/drivers/kernelsu/Kconfig
+          grep -q 'REPO_NAME := BakaSU' kernel/drivers/kernelsu/Kbuild
+
+          echo "--- wire Kbuild/Kconfig ---"
+          grep -q 'kernelsu' kernel/drivers/Makefile \
+            || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> kernel/drivers/Makefile
+          grep -q 'drivers/kernelsu/Kconfig' kernel/drivers/Kconfig \
+            || sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' kernel/drivers/Kconfig
+          grep -n 'kernelsu' kernel/drivers/Makefile
+          grep -n 'kernelsu' kernel/drivers/Kconfig
+
+          # Silence BakaSU's bare pr_info() so dmesg stops advertising
+          # "KernelSU: do_execveat_common su found" / "unmounting" etc.
+          # Only drivers/kernelsu/include/klog.h is touched; pr_err/pr_warn
+          # stay active so real failures remain visible.
+          KLOG="$GITHUB_WORKSPACE/BakaSU/kernel/include/klog.h"
+          if [ -f "$KLOG" ] && ! grep -q 'KSU_R17_QUIET_PRINFO' "$KLOG"; then
+            python3 "$GITHUB_WORKSPACE/support/quiet-bakasu-dmesg.py" "$KLOG"
+          else
+            echo "klog.h: already quieted or missing"
+          fi
+
+      - name: '8. Patch tree for BakaSU v1.0.0 + SUSFS v2.3.0'
+        shell: bash
+        run: |
+          set -euo pipefail
+          KERNEL_DIR="$PWD/kernel" bash support/patch-tree.sh
+          python3 support/check-symbols.py kernel BakaSU/kernel
+
+      - name: '9. Configure defconfig for Infinity-X 4.3 + BakaSU/SUSFS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd kernel
+          echo "=========== base defconfig ==========="
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 vendor/sm8150-perf_defconfig 2>&1 | tail -5
+          for frag in arch/arm64/configs/vendor/xiaomi/sm8150-common.config \
+                      arch/arm64/configs/vendor/xiaomi/cepheus.config; do
+            echo "--- merge $frag ---"
+            ARCH=arm64 scripts/kconfig/merge_config.sh -m -O out out/.config "$frag" >/dev/null 2>&1 \
+              || echo "::warning::merge_config returned non-zero for $frag"
+          done
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig 2>&1 | tail -3
+
+          echo "=========== BakaSU + SUSFS + Infinity-X overrides ==========="
+          ARCH=arm64 scripts/kconfig/merge_config.sh -m -O out out/.config \
+            "$GITHUB_WORKSPACE/support/override.config" >/dev/null 2>&1 \
+            || echo "::warning::override.config merge returned non-zero"
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig 2>&1 | tail -5
+
+          # IKCONFIG/IKCONFIG_PROC are mandatory on Android 17: system_server
+          # hard-checks /proc/config.gz and aborts boot without it
+          # (b/151092221). Re-force them after the merge because
+          # merge_config/olddefconfig can silently drop them.
+          echo "=========== force Android 17 boot-critical switches ==========="
+          scripts/config --file out/.config --enable IKCONFIG --enable IKCONFIG_PROC
+          scripts/config --file out/.config --disable KSU_SUSFS_PRIORITY_UID_FILTER
+          for sw in DEBUG_INFO; do
+            scripts/config --file out/.config --disable "$sw"
+          done
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig 2>&1 | tail -3
+
+          echo "=========== resolved options ==========="
+          grep -E '^CONFIG_(KSU|BPF|CGROUP_BPF|KALLSYMS|SECCOMP|ANDROID_BINDER|SECURITY_SELINUX|BUILD_ARM64|IKCONFIG|DEBUG_INFO|LOCALVERSION|QCA_CLD_WLAN|CRYPTO_LZ4|CRYPTO_ZSTD)' out/.config | sort
+
+      - name: '9.5 Freeze source tree (kill the -dirty "+" in the version string)'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd kernel
+          printf '%s\n' 'out/' '*.rej' '*.orig' >> .git/info/exclude
+          printf '%s\n' 'drivers/kernelsu' >> .git/info/exclude
+          rm -rf out/drivers/kernelsu 2>/dev/null || true
+          git add -A -- ':!out' >/dev/null 2>&1 || git add -A
+          git -c user.name=ci -c user.email=ci@local commit -q -m "ci: bakasu v1.0.0 + susfs integration" || true
+          : > .scmversion
+          echo "--- git status (must be clean) ---"
+          git status --porcelain | head -10 || true
+          echo "--- scm_version --short (must be empty) ---"
+          sh scripts/setlocalversion --short 2>/dev/null | cat -A || true
+          echo "--- kernelrelease ---"
+          make --no-print-directory -s O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 kernelrelease
+
+      - name: '10. HARD ASSERT: config + version + leak sealing'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd kernel
+          fail() { echo "::error::$*"; exit 1; }
+
+          echo "=== BakaSU driver ==="
+          [ -d drivers/kernelsu ] || fail "drivers/kernelsu missing"
+          [ -f drivers/kernelsu/Kbuild ] || fail "drivers/kernelsu/Kbuild missing"
+          grep -q 'REPO_NAME := BakaSU' drivers/kernelsu/Kbuild || fail "drivers/kernelsu is not BakaSU"
+          grep -q 'kernelsu' drivers/Makefile || fail "drivers/Makefile lacks kernelsu"
+          grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || fail "drivers/Kconfig lacks kernelsu"
+
+          echo "=== config assertions (support/assert-config.py) ==="
+          python3 "$GITHUB_WORKSPACE/support/assert-config.py" out/.config
+
+          echo "=== qcacld debug cppflags stripped ==="
+          grep -q 'filter-out -DMEMORY_DEBUG' drivers/staging/qcacld-3.0/Kbuild \
+            || fail "qcacld Kbuild lacks the cppflags filter"
+          echo "OK  qcacld Kbuild filters -DMEMORY_DEBUG/-DTIMER_MANAGER/-DPANIC_ON_BUG"
+
+          echo "=== no KernelSU-Next leftovers ==="
+          if grep -rqi 'KernelSU-Next\|KSU_NEXT' drivers/kernelsu/ 2>/dev/null; then
+            fail "KernelSU-Next leftovers detected in drivers/kernelsu"
+          fi
+          if grep -qE 'ksu_handle_execveat\(\(int \*\)AT_FDCWD|ksu_init_rc_hook|ksu_input_hook' \
+               fs/exec.c fs/read_write.c drivers/input/input.c fs/stat.c 2>/dev/null; then
+            fail "stale KernelSU-Next hook signature still present"
+          fi
+          echo "OK  clean"
+
+          echo "=== version string must not look self-built ==="
+          KR=$(make --no-print-directory -s O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 kernelrelease 2>/dev/null | tr -d '\r')
+          echo "kernelrelease = [$KR]"
+          case "$KR" in
+            *+) fail "version string has dirty '+' suffix: $KR" ;;
+          esac
+          case "$KR" in
+            *dirty*|-g*) fail "version string leaks git suffix: $KR" ;;
+          esac
+          case "$KR" in
+            *bakasu*|*BakaSU*|*susfs*|*SUSFS*) fail "version string leaks root/susfs name: $KR" ;;
+          esac
+          case "$KR" in
+            4.14.357-openela-Dev) echo "OK  clean release 4.14.357-openela-Dev" ;;
+            *) fail "unexpected kernelrelease: $KR (expected 4.14.357-openela-Dev)" ;;
+          esac
+
+          echo "=== UAPI / driver version ==="
+          UAPI=$(grep -oP 'KERNEL_SU_UAPI_VERSION = \K[0-9]+' \
+                   "$GITHUB_WORKSPACE/BakaSU/uapi/supercall.h" | head -1)
+          echo "kernel UAPI = $UAPI"
+          [ "$UAPI" = "${BAKASU_UAPI}" ] || fail "BakaSU UAPI mismatch"
+          [ "$UAPI" = "7" ] || echo "::warning::BakaSU UAPI is $UAPI (v1.0.0 expects 7)"
+          [ "$BAKASU_DRIVER" -ge 35341 ] || fail "BakaSU driver version $BAKASU_DRIVER < 35341"
+          echo "OK  UAPI $UAPI, driver $BAKASU_DRIVER"
+          echo "KSU hard assertion passed" > "$RUNNER_TEMP/ksu-asserted"
+
+      - name: '11. Fast pre-check (4.14 + SUSFS hook validation)'
+        shell: bash
+        run: |
+          set -o pipefail
+          cd kernel
+          export PATH="$TC_DIR/bin:$PATH"
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+          MK="make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1"
+
+          echo "===== 1/4 scripts prepare ====="
+          $MK scripts prepare 2>&1 | tail -6
+
+          echo "===== 2/4 generated headers (utsrelease + autoconf) ====="
+          $MK prepare 2>&1 | tail -6
+
+          echo "===== 3/4 generated headers + selinux flask.h ====="
+          $MK init/version.o 2>&1 | tail -4
+          test -f out/include/generated/compile.h || { echo "::error::compile.h not generated"; exit 1; }
+          echo "compile.h OK"
+          $MK -j"$(nproc)" security/selinux/ 2>&1 | tail -6
+          test -f out/security/selinux/flask.h || { echo "::error::flask.h not generated"; exit 1; }
+          echo "flask.h OK: $(wc -l < out/security/selinux/flask.h) lines"
+
+          echo "===== 4/4 SUSFS core + BakaSU objects ====="
+          set +e
+          $MK -k -j"$(nproc)" fs/susfs.o > /tmp/susfs-precheck.log 2>&1
+          susfs_rc=$?
+          set -e
+          echo "fs/susfs.o exit=$susfs_rc"
+
+          set +e
+          $MK -k -j"$(nproc)" drivers/kernelsu/ > /tmp/ksu-precheck.log 2>&1
+          ksu_rc=$?
+          set -e
+          echo "kernelsu target exit=$ksu_rc"
+
+          echo "===== SUSFS build diagnostics ====="
+          if grep -qE 'error:|fatal error|Error [0-9]' /tmp/susfs-precheck.log; then
+            echo "::group::susfs errors"
+            grep -nE 'error:|fatal error|Error [0-9]' /tmp/susfs-precheck.log | head -30
+            echo "::endgroup::"
+            exit 1
+          fi
+
+          echo "===== BakaSU hook / version check output ====="
+          grep -E 'manual_hook|susfs_inline|symbol_export|KERNEL_TYPE|version (code|name)|KERNEL_VERSION|SUSFS_VERSION|BakaSU' /tmp/ksu-precheck.log | head -40 || true
+
+          echo "===== compile diagnostics ====="
+          if grep -qE 'error:|fatal error|Error [0-9]' /tmp/ksu-precheck.log; then
+            echo "::group::error lines"
+            grep -nE 'error:|fatal error|Error [0-9]' /tmp/ksu-precheck.log | head -40
+            echo "::endgroup::"
+            echo "::group::context around first error"
+            awk '/error:|fatal error/ { if (!shown) { for (i=NR-12; i<=NR+6; i++) want[i]=1; shown=1 } } { buf[NR]=$0 } END { for (i in want) if (i>0 && buf[i] != "") print i": "buf[i] }' /tmp/ksu-precheck.log | sort -n | head -40
+            echo "::endgroup::"
+          fi
+
+          echo "===== hard failure scan ====="
+          if grep -qE 'You should integrate|You lost .* hook|is incompatible hook|Unsupported hook method' /tmp/ksu-precheck.log; then
+            echo "::error::BakaSU hook check rejected the tree"
+            grep -nE 'You should integrate|You lost .* hook|is incompatible hook|Unsupported hook method' /tmp/ksu-precheck.log | head -10
+            exit 1
+          fi
+
+          if [ "$ksu_rc" -ne 0 ]; then
+            echo "::error::BakaSU objects failed to compile (exit $ksu_rc), see diagnostics above"
+            exit 1
+          fi
+          echo "hook checks clean, SUSFS + BakaSU objects built"
+
+      - name: '12. Build kernel Image.gz'
+        shell: bash
+        run: |
+          set -o pipefail
+          cd kernel
+          export PATH="$TC_DIR/bin:$PATH"
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+          EXTRA="${{ github.event.inputs.extra_kcflags }}"
+          echo "clang: $(command -v clang)"
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 -j"$(nproc)" \
+            KCFLAGS="$EXTRA" Image.gz 2>&1 | tee ../build.log | tail -40
+          rc=${PIPESTATUS[0]}
+          echo "===== make exit status: $rc ====="
+          if [ "$rc" -ne 0 ]; then
+            echo "::group::first 60 error lines"
+            grep -nE 'error:|fatal error|Error [0-9]' ../build.log | head -60 || true
+            echo "::endgroup::"
+            echo "::group::SUSFS/KSU hook diagnostics"
+            grep -nE 'You should integrate|You lost|is incompatible|Unsupported hook method|susfs_inline|manual_hook|symbol_export' ../build.log | head -40 || true
+            echo "::endgroup::"
+            echo "::error::kernel build failed with status $rc"
+            exit "$rc"
+          fi
+          echo "===== build OK ====="
+
+      - name: '13. Collect kernel artifacts'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd kernel
+          BOOT=out/arch/arm64/boot
+          OUT="$GITHUB_WORKSPACE/artifacts"
+          mkdir -p "$OUT"
+
+          [ -s "$BOOT/Image" ] || { echo "::error::Image missing"; exit 1; }
+          echo "Image = $(stat -c%s "$BOOT/Image") bytes"
+          [ -s "$BOOT/Image.gz" ] || { echo "::error::Image.gz missing"; exit 1; }
+          cp "$BOOT/Image.gz" "$OUT/Image.gz"
+          cp out/System.map "$OUT/System.map"
+          cp out/.config "$OUT/kernel.config"
+          ls -lh "$OUT"
+
+      - name: '14. Verify BakaSU + SUSFS linked, ikconfig and fingerprint clean'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd kernel
+          OUT="$GITHUB_WORKSPACE/artifacts"
+
+          N=$(grep -c 'ksu_handle' "$OUT/System.map" || true)
+          echo "ksu_handle* symbols in System.map = $N"
+          [ "$N" -ge 5 ] || { echo "::error::only $N ksu symbols, BakaSU not linked"; exit 1; }
+
+          S=$(grep -c 'susfs_' "$OUT/System.map" || true)
+          echo "susfs_* symbols in System.map = $S"
+          [ "$S" -ge 20 ] || { echo "::error::only $S susfs symbols, SUSFS not linked"; exit 1; }
+
+          echo "--- leak check: build fingerprint ---"
+          if gzip -dc "$OUT/Image.gz" | strings | grep -qE 'root@(runner|fv-az)'; then
+            echo "::error::/proc/version still leaks the CI runner name"
+            gzip -dc "$OUT/Image.gz" | strings | grep -oE 'Linux version [^ ]+ \([^)]*\)' | head -3 || true
+            exit 1
+          fi
+          echo "OK  no runner fingerprint in Image.gz"
+
+          echo "--- embedded ikconfig must exist and match kernel.config ---"
+          if ! gzip -dc "$OUT/Image.gz" | strings | grep -q 'CONFIG_KSU_SUSFS_SUS_PATH'; then
+            echo "::error::no config blob in Image.gz - Android 17 system_server will abort at boot"
+            exit 1
+          fi
+          sh scripts/extract-ikconfig "$OUT/Image.gz" > "$OUT/ikconfig.extracted"
+          python3 "$GITHUB_WORKSPACE/support/check-ikconfig.py" \
+            "$OUT/ikconfig.extracted" "$OUT/kernel.config"
+          python3 "$GITHUB_WORKSPACE/support/assert-config.py" "$OUT/ikconfig.extracted"
+          echo "OK  ikconfig matches kernel.config and passes assertions"
+
+          echo "--- version string ---"
+          VER_LINE=$(gzip -dc "$OUT/Image.gz" | strings | grep -m1 -oE 'Linux version [0-9]+\.[0-9]+\.[0-9]+[^ ]* \([^)]*\)' || true)
+          echo "version line: $VER_LINE"
+          case "$VER_LINE" in
+            "Linux version 4.14.357-openela-Dev "*) echo "OK  clean Linux version" ;;
+            *) echo "::error::unexpected Linux version line: $VER_LINE"; exit 1 ;;
+          esac
+          echo "$VER_LINE" > "$OUT/version.txt"
+
+          echo "--- Image.gz header ---"
+          od -A x -t x1z -N 32 "$OUT/Image.gz"
+
+          echo "=== kallsyms filter zero-leak gate ==="
+          python3 "$GITHUB_WORKSPACE/support/check-kallsyms-leak.py" "$OUT/System.map"
+
+          echo "=== KernelSU banner count in Image.gz ==="
+          KSU_BANNER=$(gzip -dc "$OUT/Image.gz" | strings | grep -c 'KernelSU:' || true)
+          echo "KernelSU: strings in Image = $KSU_BANNER"
+          KSU_SU=$(gzip -dc "$OUT/Image.gz" | strings | grep -c 'do_execveat_common su found' || true)
+          echo "su found banner = $KSU_SU"
+          if [ "$KSU_SU" -ne 0 ]; then
+            echo "::error::pr_info silencing did not take effect (su found banner present)"
+            exit 1
+          fi
+          echo "OK  dmesg banners removed"
+
+          echo "=== required hook symbols in System.map ==="
+          for sym in ksu_handle_execveat ksu_handle_execveat_sucompat ksu_handle_stat \
+                     ksu_handle_vfs_fstat ksu_handle_faccessat ksu_handle_setresuid \
+                     ksu_handle_sys_read ksu_handle_sys_reboot ksu_handle_input_handle_event \
+                     susfs_add_sus_path susfs_set_hide_sus_mnts_for_non_su_procs \
+                     susfs_generic_fillattr_spoofer; do
+            if grep -qE " [A-Za-z] ${sym}\$" "$OUT/System.map"; then
+              echo "OK  ${sym}"
+            else
+              echo "::error::required symbol missing from System.map: ${sym}"
+              exit 1
+            fi
+          done
+
+      - name: '15. Package AnyKernel3 zip + repack helper'
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/artifacts"
+          AK3="$RUNNER_TEMP/AnyKernel3"
+          git clone --depth=1 "$AK3_REPO" "$AK3"
+          rm -rf "$AK3/.git" "$AK3/.github" "$AK3/modules" "$AK3/patch"
+          cp "$OUT/Image.gz" "$AK3/Image.gz"
+          cp "$GITHUB_WORKSPACE/support/anykernel.sh" "$AK3/anykernel.sh"
+          cd "$AK3"
+          ZIP="$GITHUB_WORKSPACE/${DEVICE_CODENAME}-infinityx-a17-bakasu-${GITHUB_RUN_NUMBER}.zip"
+          zip -r -9 "$ZIP" . -x '*.git*' >/dev/null
+          echo "zip = $ZIP ($(stat -c%s "$ZIP") bytes)"
+          unzip -l "$ZIP" | head -18
+          if unzip -l "$ZIP" | grep -qE 'dtbo|\.dtb'; then
+            echo "::error::zip must not carry dtb/dtbo on cepheus"
+            exit 1
+          fi
+          echo "OK  zip is Image.gz only"
+          cp "$ZIP" "$OUT/"
+          cp "$GITHUB_WORKSPACE/support/repack_with_magiskboot.sh" "$OUT/repack_with_magiskboot.sh"
+          chmod +x "$OUT/repack_with_magiskboot.sh"
+
+      - name: '16. SHA256SUMS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/artifacts"
+          sha256sum *.zip Image.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: '17. Upload artifacts'
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cepheus-infinityx-a17-bakasu-${{ github.run_number }}
+          path: |
+            artifacts/*.zip
+            artifacts/SHA256SUMS.txt
+            artifacts/Image.gz
+            artifacts/System.map
+            artifacts/kernel.config
+            artifacts/ikconfig.extracted
+            artifacts/version.txt
+            artifacts/repack_with_magiskboot.sh
+            build.log
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: '18. Failure diagnostics'
+        if: failure()
+        shell: bash
+        run: |
+          echo "########## error lines ##########"
+          grep -n -E 'error:|fatal error|Error [0-9]|\*\*\* ' build.log 2>/dev/null | tail -80 || true
+          echo "########## build.log tail ##########"
+          tail -100 build.log 2>/dev/null || true
+
+      - name: '19. Publish prerelease'
+        if: success()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/artifacts"
+          TAG="infinityx-a17-bakasu-r${GITHUB_RUN_NUMBER}"
+          CLANG_VERSION=$(head -1 "$RUNNER_TEMP/clang-version.txt" || echo "unknown")
+          MANAGER_APK="BakaSU_v1.0.0_${BAKASU_DRIVER}-arm64-v8a-release.apk"
+          MANAGER_URL="https://github.com/Baka-SU/BakaSU/releases/download/v1.0.0/${MANAGER_APK}"
+          export RUN_NUMBER="${GITHUB_RUN_NUMBER}"
+          export RUN_URL="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          export BUILD_DATE="$(date -u +%Y-%m-%d)"
+          export CLANG_VERSION
+          export MANAGER_APK MANAGER_URL
+          python3 "$GITHUB_WORKSPACE/support/render-release-notes.py" \
+            "$GITHUB_WORKSPACE/support/release-notes.tmpl.md" "$RUNNER_TEMP/notes.md"
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --prerelease \
+            --title "cepheus Infinity-X 4.3 (A17) BakaSU v1.0.0 + SUSFS build ${GITHUB_RUN_NUMBER}" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            "$OUT"/*.zip "$OUT/SHA256SUMS.txt" "$OUT/Image.gz" \
+            "$OUT/kernel.config" "$OUT/System.map" "$OUT/ikconfig.extracted" \
+            "$OUT/version.txt" "$OUT/repack_with_magiskboot.sh"
+          echo "release: https://github.com/${GITHUB_REPOSITORY}/releases/tag/$TAG"
+
+      - name: '20. Job summary'
+        if: always()
+        shell: bash
+        run: |
+          printf '%s\n' \
+            "## cepheus - Project Infinity-X 4.3 (A17) + BakaSU v1.0.0 + SUSFS v2.3.0" \
+            "" \
+            "- kernel: \`$KERNEL_REF\` @ \`$KERNEL_COMMIT\`" \
+            "- BakaSU: \`$BAKASU_REF\` @ \`$BAKASU_COMMIT\` (UAPI $BAKASU_UAPI, driver $BAKASU_DRIVER, SUSFS inline hook)" \
+            "- kernelrelease: \`4.14.357-openela-Dev\`" \
+            "- result: \`${{ job.status }}\`" \
+            >> "$GITHUB_STEP_SUMMARY"
